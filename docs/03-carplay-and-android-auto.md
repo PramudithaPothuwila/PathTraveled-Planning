@@ -1,6 +1,6 @@
-# Apple CarPlay & Android Auto Strategy
+# 03 — Apple CarPlay & Android Auto Integration
 
-Both Apple CarPlay and Android Auto prohibit arbitrary custom UIs and require driver-safe, host-managed templates. Neither works with a PWA/web app—both require native **Swift** (iOS) and **Kotlin** (Android) modules (even if the main mobile app is built in Flutter or React Native).
+Neither Apple CarPlay nor Android Auto permits arbitrary custom UIs—both enforce driver-safe, host-managed templates. Android Auto has a native category that fits PathTraveled cleanly, while Apple CarPlay requires careful category selection and specific workarounds for Google Maps handoff and driving alerts.
 
 ---
 
@@ -8,46 +8,52 @@ Both Apple CarPlay and Android Auto prohibit arbitrary custom UIs and require dr
 
 | Dimension | Android Auto | Apple CarPlay |
 | :--- | :--- | :--- |
-| **Best-Fit Category** | **Point of Interest (POI)** | **Driving Task** (`com.apple.developer.carplay-driving-task`) |
-| **Approval / Entitlement** | Standard Play Store review | Manual **Apple Entitlement approval** required before signing/building |
-| **UI Templates** | `PlaceListMapTemplate` (host-rendered Google map + pin list) | `CPListTemplate` / `CPPointOfInterestTemplate` (no custom maps) |
-| **Dashboard Map API Cost** | **$0** (host renders map from coordinates) | **$0** (Apple Maps templates) |
-| **Turn-by-Turn Handoff** | `geo:` intent directly to Google Maps or Waze on car screen | `comgooglemaps://` via `CPTemplateApplicationScene` (fallback to Apple Maps) |
-
-### Why "Driving Task" Over "Navigation" on CarPlay
-* Apple allows only **one** CarPlay category per app and does not offer a general scenic POI category.
-* **Navigation (`com.apple.developer.carplay-maps`)** unlocks custom live maps (`CPMapTemplate`) but is rejected unless the app provides actual turn-by-turn route guidance (`CPNavigationSession`).
-* **Driving Task** fits PathTraveled's architecture (trip logging, 1-tap roadside pin dropping, upcoming saved stops) without needing to build turn-by-turn navigation. Note: Driving Task enforces strict refresh caps (10s for UI items, 60s for POI templates) and prohibits apps framed primarily as "finding locations on a map."
+| **Best-Fit Category** | **Point of Interest (`POI`)** | **Driving Task** (recommended) or **Navigation** (strictest) |
+| **Approval / Entitlement** | Standard Play Store review (Android Auto quality guidelines) | Requires manual **Apple Entitlement approval** before building/signing |
+| **Map & UI Templates** | `PlaceListMapTemplate` (host-rendered Google map + scrollable pin list) | `CPListTemplate` / `CPPointOfInterestTemplate` (Driving Task); `CPMapTemplate` (Navigation) |
+| **Dashboard Map API Cost** | **$0** (host renders the map from coordinates) | **$0** for Apple Maps templates; custom maps require Navigation entitlement |
+| **Turn-by-Turn Handoff** | Opens **Google Maps** or Waze directly on the car screen via `geo:` intent | `MKMapItem.openInMaps()` opens Apple Maps; **use `CPTemplateApplicationScene.open` workaround for Google Maps** |
+| **PWA / Web Support?** | No (requires native Android `CarAppService`) | No (requires native iOS CarPlay framework) |
 
 ---
 
-## 2. Phased In-Car Rollout
+## 2. Apple CarPlay Category Strategy
 
-Most drivers keep Google Maps full-screen on their dashboard for turn-by-turn directions, so PathTraveled should deliver its highest-value co-pilot features before tackling CarPlay entitlements.
+Apple allows only **one** CarPlay category per app and does not offer a general scenic-POI category (POI is restricted to Parking, EV Charging, Fueling, and Quick Food Ordering).
+
+- **Chosen Path — Driving Task (`com.apple.developer.carplay-driving-task`):**
+  - Fits utilities that assist during a drive (trip logging, 1-tap roadside bookmarking, voice alerts).
+  - **Guidelines to respect:** Do not frame the CarPlay experience as "finding locations on a map"; no custom map rendering; respect refresh caps (10s for UI items, 60s for POI templates).
+  - Wait until the iOS phone app is live and functional before applying for the entitlement.
+- **Rejected Path — Navigation (`com.apple.developer.carplay-maps`):**
+  - Unlocks `CPMapTemplate`, but Apple rejects apps that do not provide full turn-by-turn route guidance (`CPNavigationSession`). Since PathTraveled hands navigation off to Google Maps, Navigation entitlement is not viable unless in-app turn-by-turn is added in the future.
+
+---
+
+## 3. Recommended 3-Stage In-Car Rollout
 
 ### Stage 1: Zero-Entitlement "Co-Pilot" Mode (Works in 100% of Cars)
-* **Background Spoken Proximity Alerts:** Run the PostGIS Live "Ahead-of-Me" Radar in the background and play brief TTS announcements (*"Scenic pull-off 1.5 km ahead on the left — safe shoulder for 2 cars"*) over Bluetooth/CarPlay/Android Auto audio while Google Maps stays on screen.
-* **Hands-Free Voice Pin Dropping:** Wire up **iOS App Intents (Siri)** and **Android App Actions** (*"Drop a PathTraveled pin"*) to save exact GPS coordinates and timestamp as a draft spot; attach photos once parked.
-* **Benefits:** Zero automotive approval delays, works in older Bluetooth-only cars, doesn't compete with Google Maps for dashboard screen space.
+- **Background Audio Proximity Alerts:** Run the Mobile Live "Ahead-of-Me" Radar in the background and play brief spoken alerts (*"Scenic pull-off 1.5 km ahead on the left, room for 2 cars"*) over Bluetooth / CarPlay / Android Auto audio while Google Maps stays on screen.
+- **Hands-Free Voice Pin Dropping:** Wire **iOS App Intents (Siri)** and **Android App Actions** so saying *"Drop a PathTraveled pin"* saves exact GPS coordinates + timestamp as a draft spot to enrich later when parked.
+- *Why first:* Zero automotive store/entitlement delays, works in older Bluetooth-only vehicles, and does not compete with Google Maps for dashboard space.
 
-### Stage 2: Android Auto (POI Category)
-* Build a native `CarAppService` using `PlaceListMapTemplate` fed by the PostGIS forward-cone query.
-* Show upcoming unmarked spots alongside the host-rendered map, plus a header **"Drop Pin"** button.
-* Tapping a spot displays safety/parking notes and a **"Navigate"** button launching `CarContext.startCarApp` with a `geo:lat,lng` intent directly to Google Maps on the dashboard.
+### Stage 2: Android Auto (`POI` Category)
+- Implement a `CarAppService` using `PlaceListMapTemplate` fed by the PostGIS forward-cone radar.
+- **UI:** Live list of upcoming unmarked stops ahead alongside the host-rendered map, plus a header **"Drop Pin"** button.
+- **Navigation Handoff:** Tapping a stop shows roadside parking/safety notes and a **"Navigate"** button firing `CarContext.startCarApp` with a `geo:lat,lng` intent straight to Google Maps on the dashboard.
 
-### Stage 3: Apple CarPlay (Driving Task Category)
-* Apply for the Driving Task entitlement **only after** the iOS app is live and functional.
-* Minimal, compliant 2-tab layout:
-  * **Tab 1 — Drive Log:** Start/stop trip recording + large **"Drop Pin Here"** button.
-  * **Tab 2 — Ahead of Me:** `CPListTemplate` of upcoming scenic stops (within Apple's refresh rate limits) with tap-to-hear details or navigation handoff.
+### Stage 3: Apple CarPlay (`Driving Task` Category)
+- Keep the CarPlay UI minimal and compliant:
+  - **Tab 1 — Drive Log:** Start/stop trip recording + large **"Drop Pin Here"** button.
+  - **Tab 2 — Ahead of Me:** `CPListTemplate` of upcoming scenic stops (within Apple's refresh limits) with tap-to-hear details or navigation handoff.
 
 ---
 
-## 3. CarPlay Google Maps Handoff Workaround
+## 4. CarPlay Google Maps Handoff Workaround
 
-Calling `UIApplication.shared.open(url)` opens Google Maps on the **iPhone screen** (causing an App Store rejection for CarPlay). Instead, open the `comgooglemaps://` scheme through the **`CPTemplateApplicationScene`** reference captured in `templateApplicationScene(_:didConnect:)`.
+Calling `UIApplication.shared.open(url)` opens Google Maps on the **iPhone screen** instead of the car display (triggering App Store rejection). Instead, call `open(_:options:completionHandler:)` directly on the active **`CPTemplateApplicationScene`**.
 
-### 1. Whitelist Scheme in `Info.plist`
+### Step 1: Whitelist Scheme in `Info.plist`
 ```xml
 <key>LSApplicationQueriesSchemes</key>
 <array>
@@ -55,7 +61,9 @@ Calling `UIApplication.shared.open(url)` opens Google Maps on the **iPhone scree
 </array>
 ```
 
-### 2. Launch via CarPlay Scene (with Apple Maps Fallback)
+### Step 2: Retain `CPTemplateApplicationScene` & Handoff with Apple Maps Fallback
+Save the `templateApplicationScene` reference in `templateApplicationScene(_:didConnect:)`, then trigger navigation via the CarPlay scene:
+
 ```swift
 func navigateInCarPlay(
     carPlayScene: CPTemplateApplicationScene,
@@ -85,36 +93,40 @@ func navigateInCarPlay(
 }
 ```
 
-### Implementation Gotchas
-* **Real Hardware Required:** The Xcode CarPlay Simulator has no Google Maps or App Store (`canOpenURL` always returns `false`). Must test on a physical iPhone + CarPlay head unit.
-* **1-Tap Start:** Depending on the Google Maps version, the driver may still need to tap **Start** on the car screen to begin voice guidance.
-* **Location Permissions:** If Google Maps is set to "While Using" and hasn't been opened recently on iPhone, it can occasionally open to a blank map; allow users to choose their preferred nav app (Google Maps vs. Apple Maps) in PathTraveled settings.
-* **Web/Phone Handoff Mirrors Automatically:** Starting a multi-stop route from the web planner or iPhone app via a standard Google Maps URL automatically mirrors onto CarPlay once connected.
+### Real-World Gotchas
+- **Physical Testing Required:** The Xcode CarPlay Simulator has no Google Maps or App Store, so `canOpenURL` always returns `false`; verify on a physical iPhone + CarPlay head unit.
+- **1-Tap Start:** Depending on Google Maps version, the driver may still tap **Start** on the car screen to begin voice guidance.
+- **Location Permission Quirk:** If Google Maps is set to "While Using" and hasn't been opened recently on iPhone, it can briefly open blank on CarPlay. Allow users to pick Google Maps or Apple Maps in PathTraveled settings.
+- **Web/Phone Mirroring:** Multi-stop trips launched from the PathTraveled web planner or phone app into Google Maps automatically mirror onto CarPlay once connected.
+- *(Note: On iOS 18.4+, `geo-navigation:///directions?destination=...` respects the system Default Navigation App in supported regions such as the EU, though `comgooglemaps://` via `carPlayScene.open` remains the most reliable global method.)*
 
 ---
 
-## 4. Driving Notifications & Alerts in CarPlay
+## 5. Driving Alerts & Notifications
 
-Standard push/local notifications (`UNUserNotificationCenter`) are suppressed or muted in CarPlay and silenced by Driving Focus. Use **Spoken Audio Prompts** as the primary alert channel and **CarPlay Live Activities** as the visual glanceable layer.
+Standard iOS local/push notifications (`UNUserNotificationCenter`) are suppressed and muted on CarPlay and silenced further by Driving Focus.
 
-| Method | Works Over Google Maps? | Works with Driving Focus? | Role in PathTraveled |
+| Method | Works Over Google Maps? | Works with Driving Focus? | Decision |
 | :--- | :--- | :--- | :--- |
-| **Spoken Audio Prompts** (`AVAudioSession` + TTS) | **Yes** | **Yes** | **Primary alert.** Ducks music/FM radio briefly, announces spot, restores audio. |
-| **Live Activities** (`ActivityKit`, iOS 26+) | **Yes** (CarPlay Dashboard) | **Yes** | **Visual layer.** Glanceable card showing next spot, distance, and parking note. |
-| **Local / Push Notifications** | No / Unreliable | No | **Skip.** Muted/unsupported for Driving Task apps. |
-| **Critical Alerts** | Yes | Yes | **Not allowed.** Reserved for genuine safety/medical emergencies. |
+| **Spoken Audio Prompts** (`AVAudioSession` + TTS) | **Yes** (car speakers) | **Yes** | **Primary alert layer.** Ducks music/radio briefly, speaks the alert, restores audio. |
+| **CarPlay Live Activities** (`ActivityKit`, iOS 26+) | **Yes** (CarPlay Dashboard) | **Yes** | **Primary visual layer.** Glanceable card showing next spot, distance, and parking note. |
+| **Standard Local / Push Notifications** | **No / Unreliable** | **No** | **Skip** on CarPlay. |
+| **Critical Alerts** | Yes | Yes | **Not allowed** (restricted to safety/medical emergencies). |
 
-### Spoken Proximity Audio Setup (iOS)
-* **Background Modes (`Info.plist`):** Enable both `location` and `audio` in `UIBackgroundModes`.
-* **`AVAudioSession` Configuration:**
-  * Category: `.playback`
-  * Mode: `.voicePrompt`
-  * Options: `[.duckOthers, .interruptSpokenAudioAndMixWithOthers]`
-* **Critical Rule:** Activate the audio session right before speaking and immediately call `setActive(false, options: .notifyOthersOnDeactivation)` when the utterance completes. Leaving it active keeps car music ducked and traps the car's volume knob on "navigation volume."
-
-### CarPlay Live Activities (iOS 26+)
-* Start an `ActivityKit` Live Activity when the user taps **"Start Drive"**.
-* Update it locally from the background radar loop with the next spot's name, distance, and pull-off note (e.g., *Waterfall Pull-off · 1.2 km · Dirt turnout*).
+### iOS / CarPlay Implementation Details
+- **Background Modes (`Info.plist`):** Enable `location` and `audio` in `UIBackgroundModes`.
+- **`AVAudioSession` Configuration:**
+  - Category: `.playback`
+  - Mode: `.voicePrompt`
+  - Options: `[.duckOthers, .interruptSpokenAudioAndMixWithOthers]`
+- **Critical Gotcha — Deactivate Immediately:** Activate `AVAudioSession` right before speaking and call `setActive(false, options: .notifyOthersOnDeactivation)` as soon as speech ends; otherwise car music stays ducked and the volume knob stays locked to navigation volume.
+- **iOS 26+ CarPlay Live Activities:** Start an `ActivityKit` Live Activity when the user taps **"Start Drive"** and update it locally as the forward-cone radar detects upcoming stops (e.g., *Waterfall Pull-off · 1.2 km · Dirt turnout*).
 
 ### Android Auto Parity
-* Post heads-up notifications via `NotificationCompat` with `CarAppExtender`, paired with TTS audio prompts using `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`.
+- Use `NotificationCompat` with `CarAppExtender` for dashboard heads-up notifications alongside spoken TTS audio using `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`.
+
+---
+
+## 6. Cross-Platform Mobile Stack Note
+
+Even if the phone app is built in **Flutter** or **React Native**, CarPlay and Android Auto screens and audio/scene bridges must be implemented as thin **native Swift and Kotlin modules** (Expo Go will not run CarPlay or Android Auto).

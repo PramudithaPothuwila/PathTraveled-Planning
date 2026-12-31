@@ -1,63 +1,63 @@
-# Google Maps & Routing Architecture
+# 02 — Google Maps & Routing Architecture
 
-## Core Strategy
+## Core Architectural Decision
 
-Treat **Google Maps Platform** strictly as the **rendering, web-planning, and navigation handoff layer**, while keeping all user-generated coordinates, EXIF metadata, routes, and media as **first-party data** in PostgreSQL + PostGIS.
+With downloadable **offline maps dropped**, PathTraveled stays **100% on Google Maps Platform** with zero map-mixing or tile-caching Terms of Service conflicts.
 
-Because downloadable offline map tiles are scrapped, PathTraveled stays **100% on Google Maps Platform** with no map-mixing or tile-caching Terms of Service conflicts.
+- **Google Maps Platform** is used strictly as the **rendering, route-calculation, and navigation-handoff layer**.
+- **First-Party Data Ownership:** All phone GPS coordinates, photo EXIF coordinates, `.gpx` tracks, spot metadata, and media are 100% PathTraveled's own data stored permanently in PostgreSQL + PostGIS and object storage.
 
 ---
 
-## 1. Google Maps APIs Mapped to Roadmap
+## 1. Google Maps Platform APIs Mapped to Roadmap
 
-Google Maps Platform uses per-SKU monthly free usage caps (10,000/mo Essentials, 5,000/mo Pro, 1,000/mo Enterprise), while native mobile map views remain unlimited.
+Google Maps Platform provides per-SKU monthly free usage caps (10,000/mo Essentials, 5,000/mo Pro, 1,000/mo Enterprise), while standard native mobile map views remain unlimited.
 
 | Phase | Feature | Google Maps Service | Free Cap & Paid Tier |
 | :--- | :--- | :--- | :--- |
-| **Phase 1 (MVP)** | Interactive mobile map & photo-thumbnail pins | **Maps SDK for Android / iOS** | **Unlimited free** (standard styling) |
-| **Phase 1 (MVP)** | "Navigate Here" turn-by-turn handoff | **Google Maps URLs** (deep link) | **Unlimited free** (no API key) |
+| **Phase 1 (MVP)** | Interactive mobile map & custom photo-thumbnail pins | **Maps SDK for Android / iOS** | **Unlimited free** (standard / local JSON styling) |
+| **Phase 1 (MVP)** | "Navigate Here" handoff to turn-by-turn GPS | **Google Maps URLs** (deep link) | **Unlimited free** (no API key required) |
 | **Phase 1 (MVP)** | Auto-tagging town/region from GPS (optional) | **Geocoding API** (Essentials) | 10,000/mo free, then $5 / 1K |
 | **Phase 2** | Shareable read-only web trip stories | **Maps JavaScript API** (Dynamic Maps) | 10,000/mo free, then $7 / 1K |
 | **Phase 2** | Link preview thumbnails for shared trips | **Static Maps API** (Essentials) | 10,000/mo free, then $2 / 1K |
-| **Phase 2** | Optional GPS trail road snapping | **Roads API – Route Traveled** (Pro) | 5,000/mo free, then $10 / 1K |
-| **Phase 3** | Web "Planned Corridor" route geometry | **Routes API – Compute Routes** (Essentials) | 10,000/mo free, then $5 / 1K |
+| **Phase 2** | Optional cleanup snapping noisy GPS trails to roads | **Roads API — Route Traveled** (Pro) | 5,000/mo free, then $10 / 1K |
+| **Phase 3** | Web "Along My Route" Planned Corridor | **Routes API — Compute Routes** (Essentials) | 10,000/mo free, then $5 / 1K |
 | **Phase 4** | Auto-attaching pin altitude | **Elevation API** (Pro) | 5,000/mo free, then $5 / 1K |
 | **Phase 4** | 3D map-flyover trip reels | **Photorealistic 3D Tiles** (Enterprise) | 1,000/mo free, then $6 / 1K |
 
-### Terms of Service & Cost Guardrails
-* **No Cloud-Based Map Styling in MVP:** Turning on Cloud styling switches native mobile map loads to Dynamic Maps billing (10K/mo cap). Stick to default maps or local JSON styling.
-* **First-Party Data vs. 30-Day Cache Rule:** Raw phone GPS, photo EXIF coordinates, and recorded `.gpx` tracks are 100% PathTraveled's data and can be stored indefinitely. Only Google-returned enrichments (reverse-geocoded labels, Routes polylines, snapped roads) fall under Google's 30-day cache limit.
-* **Offline Capture Queue is Compliant:** Saving your own GPS coordinates, photos, and notes locally while offline and syncing later does not violate Google's no-tile-caching rule.
-* **Raw Polylines First (Phase 2):** Draw recorded GPS breadcrumbs directly on the native SDK for free; offer "Snap to Roads" only as an optional manual cleanup action.
-* **API Key Lockdown:** Restrict keys by Android package + SHA-1, iOS Bundle ID, and web HTTP referrer, and configure hard daily quota caps in Google Cloud Console.
+---
+
+## 2. ToS & $0 MVP Cost Guardrails
+
+1. **No Cloud-Based Map Styling on Mobile:** Standard Maps SDK loads on Android/iOS are unlimited and free. Enabling Cloud-based map styling switches billing to Dynamic Maps (10,000/mo free cap). Stick to default maps or local JSON styling.
+2. **Use Free Deep Links Instead of Navigation SDK:** Never pay for the Navigation SDK ($25/1K). Hand off turn-by-turn directions via standard Google Maps URLs:
+   ```text
+   https://www.google.com/maps/dir/?api=1&destination=7.9570,80.7603&travelmode=driving
+   ```
+3. **30-Day Cache Rule:** Google limits caching of Google-enriched outputs (Geocoding, Routes, Roads) to 30 consecutive days. Keep a clean separation: store raw GPS, EXIF, and `.gpx` permanently; treat Google API outputs as ephemeral/refreshable.
+4. **Render Raw Polylines First (Phase 2):** Draw recorded GPS trails natively on the map SDK for free; make Roads API snapping an explicit opt-in action.
+5. **Lock Down API Keys Immediately:** Restrict keys by Android package + SHA-1, iOS Bundle ID, or web HTTP referrer, and set hard daily quota caps in Google Cloud Console.
 
 ---
 
-## 2. Two-Mode Discovery Architecture ("Along My Route")
+## 3. Two-Mode Spatial Discovery Architecture
 
-Because the consumer Google Maps app is a black box (PathTraveled cannot observe when Google Maps auto-reroutes a driver mid-trip), discovery is split cleanly into two modes:
+Because the consumer Google Maps app is a black box (once handed off, PathTraveled cannot see if Google Maps reroutes the driver) and the Routes API is stateless, spatial discovery is split into two distinct modes:
 
 | Mode | Platform | Layer 1 (Routes API) | Layer 2 (PostGIS Query) | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. Planned Corridor** | **Web App Only** | Google Routes API (`computeRoutes`) | `ST_DWithin` along route polyline, ordered by `ST_LineLocatePoint` | Pre-trip planning, picking stops, and handing off to Google Maps |
-| **2. Live "Ahead-of-Me" Radar** | **Mobile App** | **0 calls** | Forward-cone query (~5 km) using live GPS + compass bearing (`heading`) | Background driving alerts; works even if Google Maps reroutes the driver |
+| **1. Planned Corridor** | **Web App Only** | 1 Essentials call per trip (+1 when recalculating with selected stops) | `ST_DWithin` along simplified route polyline, ordered by `ST_LineLocatePoint` | Pre-trip discovery, building a multi-stop itinerary, and handing off to Google Maps |
+| **2. Live "Ahead-of-Me" Radar** | **Mobile App** | **0 calls** | Query pins inside a **~5 km forward cone** using live GPS + compass bearing/heading | Real-time driving alerts; works seamlessly even if Google Maps reroutes onto a different road |
 
 ---
 
-## 3. Mode 1: Planned Corridor (Web App)
+## 4. Deep Dive: Mode 1 — Web Planned Corridor ("Along My Route")
 
 ### Layer 1: Google Routes API (`computeRoutes`)
-* **Stop Limit & Tier Sweet Spot:** Cap each trip leg at **9 intermediate stops** (11 total points including origin and destination).
-  * **Routes API Essentials:** Up to 10 intermediate stops (10K free/mo, $5/1K after).
-  * **Routes API Pro:** Triggered at 11–25 stops or if `optimizeWaypointOrder: true` (5K free/mo, $10/1K after).
-  * **Google Maps URL Handoff:** Accepts up to **9 waypoints** on mobile app/desktop (3 in mobile browser).
-* **Auto-Split Long Trips:** If a user selects >9 stops on a multi-day trip, let them plan the full trip on web and automatically split the handoff into **Leg 1**, **Leg 2**, etc. (where Leg 1's last stop becomes Leg 2's `origin`).
-* **Keep Calls in Essentials Tier:**
-  * Set `"routingPreference": "TRAFFIC_UNAWARE"` (live traffic isn't needed for pre-trip planning).
-  * Leave `optimizeWaypointOrder` turned **off** (PostGIS `ST_LineLocatePoint` already orders stops sequentially along the route for free).
-  * Debounce recalculations or use an explicit "Update Route" action when selecting stops.
+- Call `computeRoutes` with `origin` and `destination` to get the baseline route polyline.
+- Keep `routingPreference: "TRAFFIC_UNAWARE"` and leave `optimizeWaypointOrder` **off** — this keeps requests in the **Essentials** tier (10,000 free/mo) instead of doubling cost to Pro.
+- Debounce route recalculations when users click multiple stops (or provide an explicit "Update Route" action).
 
-Example `computeRoutes` request:
 ```json
 {
   "origin": { "location": { "latLng": { "latitude": 7.2906, "longitude": 80.6337 } } },
@@ -72,7 +72,7 @@ Example `computeRoutes` request:
 ```
 
 ### Layer 2: PostGIS Spatial Corridor Query
-Simplify the polyline first (`ST_Simplify`) for fast spatial indexing, filter by buffer distance, and order by `ST_LineLocatePoint` so stops appear in exact driving sequence:
+Simplify the polyline first (~50–100m tolerance) so spatial indexing stays fast, filter within the corridor buffer, and order pins sequentially along the route using `ST_LineLocatePoint` (giving free sequential stop ordering without paid waypoint optimization):
 
 ```sql
 WITH route AS (
@@ -92,24 +92,35 @@ WHERE (p.visibility = 'public' OR p.user_id = :current_user_id)
 ORDER BY progress_pct ASC;
 ```
 
-* **Buffer Presets:**
-  * **On the Roadside:** 150–300m (direct pull-offs & viewpoints)
-  * **Quick Detour:** 2 km (short turn-offs)
-  * **Explore Area:** 5–10 km (hidden gems near the corridor)
-* **Crow-Flies vs. Detour:** Show straight-line distance immediately from PostGIS; only calculate actual road detour when a user adds/inspects a specific stop.
+### UX & Corridor Rules
+- **Buffer Presets:**
+  - **On the Roadside (150–300 m):** Direct pull-offs and viewpoints.
+  - **Quick Detour (2 km):** Short turn-offs worth ~5 minutes.
+  - **Explore Area (5–10 km):** Hidden gems near the corridor.
+- **Straight-Line vs. Detour Time:** Show cheap `ST_DWithin` distance immediately; compute actual driving detour time only when a user inspects or adds a stop.
+- **Ranking & Clustering:** Cluster pins on long trips and rank list results by recency of condition updates, media count, and matching user tags.
 
-### Multi-Stop Handoff to Google Maps ($0)
-Build a standard deep link (or QR code / "Send to Phone" link) with ordered coordinates separated by `|` (`%7C`):
+### Multi-Stop Limits & Google Maps URL Handoff
 
-```text
-https://www.google.com/maps/dir/?api=1&origin=7.2906,80.6337&destination=6.9497,80.7891&waypoints=7.1520,80.6910%7C7.0110,80.7420&travelmode=driving
-```
+| Stage | Max Intermediate Stops | Pricing / Cap | Key Constraint |
+| :--- | :--- | :--- | :--- |
+| **Routes API (Essentials)** | **Up to 10 stops** | 10,000 free/mo, then $5 / 1K | `TRAFFIC_UNAWARE` + no waypoint optimization |
+| **Routes API (Pro)** | **11 to 25 stops** | 5,000 free/mo, then $10 / 1K | Triggered at 11+ stops or with `optimizeWaypointOrder: true` |
+| **Google Maps URL Handoff** | **9 stops** (App / Desktop)<br>**3 stops** (Mobile browser) | **Unlimited free** | Extra stops beyond the cap are silently ignored |
+
+- **Design Sweet Spot:** Cap each handoff leg at **9 intermediate stops** (11 total points including origin and destination). This matches the Google Maps mobile app limit and stays strictly within the cheaper Routes API Essentials tier.
+- **Auto-Split Long Trips:** If a user selects more than 9 stops on a multi-day trip, automatically split the handoff into **Leg 1** and **Leg 2** buttons (Leg 1's final stop becomes Leg 2's origin).
+- **Handoff URL Format** (coordinates ordered by `progress_pct`, separated by `%7C`):
+  ```text
+  https://www.google.com/maps/dir/?api=1&origin=7.2906,80.6337&destination=6.9497,80.7891&waypoints=7.1520,80.6910%7C7.0110,80.7420&travelmode=driving
+  ```
 
 ---
 
-## 4. Mode 2: Live "Ahead-of-Me" Radar (Mobile)
+## 5. Mode 2 — Mobile Live "Ahead-of-Me" Radar
 
-* Runs while driving (in foreground or background alongside Google Maps).
-* Uses **zero** Google Routes API calls.
-* Queries PostGIS every few kilometers for pins inside a **~5 km forward-facing cone** computed from the device's live GPS coordinates and compass bearing (`heading`).
-* Automatically adapts if Google Maps reroutes the driver around traffic onto a different road.
+- Runs in the background on mobile while the user drives (even with Google Maps open full-screen for turn-by-turn directions).
+- Periodically queries PostGIS (every few kilometers) for scenic pins within a **~5 km forward-facing cone** based on current GPS coordinates and driving heading.
+- **Benefits:**
+  - **$0 Google Routes API cost** during driving.
+  - **Immune to rerouting:** If Google Maps reroutes around traffic or the driver takes an unplanned scenic detour, the forward cone automatically picks up unmarked stops on the new road.
